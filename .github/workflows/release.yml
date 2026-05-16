@@ -1,0 +1,216 @@
+name: Release
+
+# Triggered when a GitHub Release is published (manually or via the UI).
+# Build matrix produces static Go binaries for Linux on amd64 / arm64 / armv7,
+# plus a separate "alpine" (musl) build for amd64 / arm64. Each archive bundles
+# the updater binary, auth_helper.py, README, and LICENSE so users get
+# everything needed at runtime in one download. They still need to provide
+# Python 3 + `pip install proton-core` on the host themselves — see README.
+
+on:
+  release:
+    types: [published]
+  # Allow ad-hoc dry runs without publishing a release.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build (must already exist). Used for archive naming."
+        required: true
+        default: "vX.Y.Z-dryrun"
+
+permissions:
+  contents: write   # required by softprops/action-gh-release to upload assets
+
+env:
+  GO_VERSION: "1.26.3"
+
+jobs:
+  # ------------------------------------------------------------------
+  # Pre-build sanity: gate the release on tests + go vet passing.
+  # If anything fails here the matrix below never runs.
+  # ------------------------------------------------------------------
+  check:
+    name: Test & vet
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+
+      - name: Download modules
+        run: go mod download
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test
+        run: go test -race -count=1 ./...
+
+  # ------------------------------------------------------------------
+  # Build matrix. CGO_ENABLED=0 means the binaries are fully static
+  # and work on both glibc and musl. The "alpine" variants are tagged
+  # separately for users who explicitly want a musl-labelled download.
+  # ------------------------------------------------------------------
+  build:
+    name: Build ${{ matrix.label }}
+    needs: check
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-amd64
+            goos: linux
+            goarch: amd64
+            goarm: ""
+          - label: linux-amd64-musl
+            goos: linux
+            goarch: amd64
+            goarm: ""
+          - label: linux-arm64
+            goos: linux
+            goarch: arm64
+            goarm: ""
+          - label: linux-arm64-musl
+            goos: linux
+            goarch: arm64
+            goarm: ""
+          - label: linux-armv7
+            goos: linux
+            goarch: arm
+            goarm: "7"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+
+      - name: Resolve version tag
+        id: version
+        run: |
+          if [ "${{ github.event_name }}" = "release" ]; then
+            echo "tag=${{ github.event.release.tag_name }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build static binary
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          GOARM: ${{ matrix.goarm }}
+        run: |
+          mkdir -p dist
+          out="dist/updater"
+          # -trimpath strips local build paths; -s -w drops DWARF + symbol tables.
+          # The result is a single static binary, no libc dependency.
+          go build -trimpath -ldflags="-s -w -X main.version=${{ steps.version.outputs.tag }}" \
+            -o "$out" ./cmd/updater
+          file "$out" || true
+          ls -lh "$out"
+
+      - name: Stage release contents
+        run: |
+          stage="proton-gluetun-updater-${{ steps.version.outputs.tag }}-${{ matrix.label }}"
+          mkdir -p "$stage"
+          cp dist/updater         "$stage/updater"
+          cp auth_helper.py       "$stage/auth_helper.py"
+          cp README.md            "$stage/README.md"
+          cp LICENSE.md           "$stage/LICENSE.md"
+          chmod +x "$stage/updater"
+          # A tiny per-archive INSTALL note so users don't have to find the README section.
+          cat > "$stage/INSTALL.txt" <<'EOF'
+          proton-gluetun-updater — quick install
+
+          1. Move `updater` somewhere on $PATH (e.g. /usr/local/bin/).
+          2. Place `auth_helper.py` next to it (or set AUTH_HELPER_PATH to its full path).
+          3. Install the Python runtime dependency (one time):
+
+                 python3 -m pip install \
+                     "proton-core @ git+https://github.com/ProtonVPN/python-proton-core.git@v0.7.0"
+
+             Use a venv if you prefer:
+                 python3 -m venv /opt/proton-updater-venv
+                 /opt/proton-updater-venv/bin/pip install \
+                     "proton-core @ git+https://github.com/ProtonVPN/python-proton-core.git@v0.7.0"
+                 export PYTHON_BIN=/opt/proton-updater-venv/bin/python3
+
+          4. Run with at minimum:
+                 PROTON_USERNAME=you@example.com \
+                 PROTON_PASSWORD=secret \
+                 STORAGE_FILEPATH=/var/lib/proton-updater \
+                 ./updater
+
+          See README.md for the full env-var reference.
+          EOF
+          echo "stage=$stage" >> "$GITHUB_ENV"
+
+      - name: Create archive
+        run: |
+          tar -czf "${stage}.tar.gz" "$stage"
+          (cd "$stage" && zip -r "../${stage}.zip" .)
+          sha256sum "${stage}.tar.gz" "${stage}.zip" > "${stage}.sha256"
+          ls -lh "${stage}".*
+
+      - name: Upload artifact (workflow_dispatch only)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.stage }}
+          path: |
+            ${{ env.stage }}.tar.gz
+            ${{ env.stage }}.zip
+            ${{ env.stage }}.sha256
+          retention-days: 14
+
+      - name: Attach to GitHub Release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ${{ env.stage }}.tar.gz
+            ${{ env.stage }}.zip
+            ${{ env.stage }}.sha256
+          fail_on_unmatched_files: true
+
+  # ------------------------------------------------------------------
+  # Aggregated checksum file across all archives — easier for users
+  # to verify all platforms in one place. Runs after every build.
+  # ------------------------------------------------------------------
+  checksums:
+    name: Aggregate checksums
+    needs: build
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release assets
+        uses: robinraju/release-downloader@v1
+        with:
+          tag: ${{ github.event.release.tag_name }}
+          fileName: "*.sha256"
+          out-file-path: sums
+
+      - name: Combine
+        run: |
+          cd sums
+          cat *.sha256 | sort > ../SHA256SUMS.txt
+          cd ..
+          ls -lh SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attach combined checksums
+        uses: softprops/action-gh-release@v2
+        with:
+          files: SHA256SUMS.txt
+          fail_on_unmatched_files: true

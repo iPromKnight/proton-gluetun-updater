@@ -1,0 +1,30 @@
+# Build artefacts
+/updater
+*.exe
+
+# Test artefacts
+/test-out/
+*.test
+*.out
+coverage.out
+coverage.html
+
+# Local helper venv (for running auth_helper.py outside Docker)
+.venv/
+__pycache__/
+*.pyc
+
+# Editor / IDE
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# Local docker overrides
+docker-compose.local.yml
+docker-compose.test.yml
+
+# Session state / scratch
+CONTEXT.md
+AGENTS.md
+CLAUDE.md
